@@ -115,3 +115,129 @@ class CurrentSiteMiddleware(MiddlewareMixin):
         site = get_current_site(request)
         site.configuration = TenantSiteConfigProxy()
         request.site = site
+
+
+from urllib.parse import urlparse, parse_qs
+import urllib.parse
+from eox_tenant.models import Microsite, TenantConfig
+from django.db import connections
+from django.contrib.sites.models import Site # Import Site model
+
+
+class CurrentSiteDatabase(MiddlewareMixin):
+    """
+    Middleware for sepcifing the database details - RV
+    """
+    #_original_site_id_for_request = 2 # Global/class variable to store original SITE_ID for current request
+
+    def process_request(self, request):
+        """
+        Get the current site for a given request a set the configuration.
+        """
+        request._original_site_id_for_request = getattr(settings, 'SITE_ID', None)
+
+        host = request.get_host().split(':')[0]  # get domain without port
+        logging.info(f'host isssssssssssssssss {host}')
+
+
+        normalized_host = host
+        is_studio_request = False
+        if host.startswith("studio."):
+            normalized_host = host.replace("studio.", "", 1)
+            is_studio_request = True
+
+        default_db = "openedx"
+        #target_site_id = settings.SITE_ID # Default to main site ID
+        target_site_id = None
+        logging.info(f'get currentSiteeee {get_current_site(request)} ')
+        current_site = get_current_site(request)
+
+        # --- STEP 1: Determine target_site_id from the domain ---
+        try:
+            site_obj = Site.objects.get(domain=normalized_host)
+            target_site_id_from_domain = site_obj.id
+            LOG.info(f"Middleware: Found Site ID {target_site_id_from_domain} for domain '{normalized_host}'.")
+        except Site.DoesNotExist:
+            LOG.warning(f"Middleware: No Django Site object found for domain '{normalized_host}'. Cannot determine specific SITE_ID.")
+        except Exception as e:
+            LOG.error(f"Middleware: Error looking up Site for domain '{normalized_host}': {e}", exc_info=True)
+
+        try:
+            # 2. Find TenantConfig for this site
+            tenant_config = TenantConfig.objects.get_configurations(domain=normalized_host)
+            database_name = None
+
+            if tenant_config:
+                lms_config = tenant_config.get("lms_configs", {})
+                database_name = lms_config.get("DATABASE_NAME")
+                logging.info(f'database_name for {normalized_host} is {database_name}')
+
+            if not database_name:
+                database_name = default_db
+
+            if tenant_config:
+                config_for_host = tenant_config.get("lms_configs", {})
+                target_site = config_for_host.get("LMS_BASE_URL")
+            
+                if is_studio_request:
+                    target_site = config_for_host['MFE_CONFIG']["STUDIO_BASE_URL"]
+                logging.info(f'target siteeeeeeeeee {target_site}')
+            target_site_id = Site.objects.get(domain=current_site).id
+            logging.info(f'Get Target Site having {target_site_id}')
+
+        except TenantConfig.DoesNotExist:
+            # If no tenant config is found, default to default DB
+            database_name = default_db
+
+        current_db_name = connections['default'].settings_dict['NAME']
+        logging.info(f"previous current database sett is {connections['default'].settings_dict['NAME']}")
+
+        # Switch DB only if different
+        if current_db_name != database_name:
+            connections['default'].settings_dict['NAME'] = database_name
+            connections['default'].close()
+
+
+        try:
+            from common.djangoapps.third_party_auth.models import OAuth2ProviderConfig
+            OAuth2ProviderConfig.clear_cache()
+            logging.info("Cleared third_party_auth OAuth2ProviderConfig cache after DB switch.")
+        except Exception as e:
+            logging.warning(f"Failed to clear OAuth2ProviderConfig cache: {e}")
+            logging.info(f"current database sett is {connections['default'].settings_dict['NAME']}")
+
+
+
+        if target_site_id is not None and settings.SITE_ID != target_site_id:
+            settings.SITE_ID = target_site_id
+            # Also clear Site cache to ensure correct Site object is fetched next time
+            Site.objects.clear_cache()
+            LOG.info(f"Middleware: Set Django settings.SITE_ID to {target_site_id} {settings.SITE_ID}.")
+        elif not target_site_id and settings.SITE_ID != settings.DEFAULT_SITE_ID:
+            # If no target_site_id (e.g., tenant not found) but settings.SITE_ID was changed, revert to default
+            settings.SITE_ID = settings.DEFAULT_SITE_ID
+            Site.objects.clear_cache()
+            LOG.info(f"Middleware: Reverted Django settings.SITE_ID to default ({settings.DEFAULT_SITE_ID}).")
+        else:
+            LOG.debug(f"Middleware: Django settings.SITE_ID already {settings.SITE_ID}. No change needed.")
+
+
+
+
+
+    def process_response(self, request, response):
+        """
+        Revert site ID and clear cache after the response.
+        """
+        # Revert settings.SITE_ID to its original value for this request
+        if hasattr(request, '_original_site_id_for_request') and settings.SITE_ID != request._original_site_id_for_request:
+            settings.SITE_ID = request._original_site_id_for_request
+            Site.objects.clear_cache()
+            LOG.debug(f"Middleware: Reverted settings.SITE_ID to original {request._original_site_id_for_request}.")
+        
+        # Ensure database connection is closed after the request (optional but good practice)
+        connections['default'].close()
+        LOG.debug(f"Middleware: Closed default DB connections for request to {request.get_host()}.")
+        
+        return response
+

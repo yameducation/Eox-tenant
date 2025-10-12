@@ -23,14 +23,18 @@ class EoxTenantOAuth2Validator(EdxOAuth2Validator):
         """Return the application if the current url is allowed."""
         current_url = get_current_request().build_absolute_uri('/')
         allowed_auth_applications = getattr(settings, 'ALLOWED_AUTH_APPLICATIONS', [])
+        #allowed_applications = allowed_auth_applications + DEFAULT_ALLOWED_AUTH_APPLICATIONS
+        #allowed_applications = getattr(settings, 'ALLOWED_AUTH_APPLICATIONS', [])
+        allowed_applications = ['cms-sso','ecommerce-sso','discovery-sso','cairn-sso','discovery','ecommerce','Auth0 API Auth Exchange','t1-yam-sso']
         allowed_applications = allowed_auth_applications + DEFAULT_ALLOWED_AUTH_APPLICATIONS
         application = super()._load_application(client_id, request)
 
         if not application:
             return None
 
+        logging.info(f'allowed application checking {settings.ALLOWED_AUTH_APPLICATIONS}')
         application_name = application.name
-
+        logging.info(f'application name is  {application_name}   {allowed_applications}   {current_url}')
         if application.redirect_uri_allowed(current_url) or application_name in allowed_applications:
             return application
 

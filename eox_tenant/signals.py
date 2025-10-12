@@ -32,7 +32,7 @@ from eox_tenant.async_utils import AsyncTaskHandler
 from eox_tenant.constants import CMS_CONFIG_COLUMN, LMS_CONFIG_COLUMN
 from eox_tenant.receivers_helpers import get_tenant_config_by_domain
 from eox_tenant.utils import synchronize_tenant_organizations
-
+from django.db import connections
 LOG = logging.getLogger(__name__)
 
 # Read at the beginning so this can not be modified by the tenant configs
@@ -48,6 +48,13 @@ def _update_settings(domain, config_key):
     if not config.get("EDNX_USE_SIGNAL"):
         LOG.info("Site %s, does not use eox_tenant signals", domain)
         return
+
+    #YAM CR CHANGES:
+    # Store the original database name before settings are potentially overridden
+    # This is important for tasks that might operate on the default DB alias
+    # but could have its name changed.
+    original_db_name_for_default_alias = connections['default'].settings_dict['NAME']
+
 
     base_settings.EDNX_TENANT_KEY = tenant_key
     base_settings.EDNX_TENANT_DOMAIN = domain
@@ -71,6 +78,23 @@ def _update_settings(domain, config_key):
             _repopulate_apps(base_settings.EDNX_TENANT_INSTALLED_APPS)
     except AttributeError:
         pass
+
+    # --- ADD THIS DATABASE SWITCHING LOGIC ---
+    # After updating settings, check if the default database name has changed
+    new_db_name_for_default_alias = connections['default'].settings_dict['NAME']
+    
+    if new_db_name_for_default_alias != original_db_name_for_default_alias:
+        LOG.info(
+            "PID: %s DATABASE SWITCH: Default DB name changed from '%s' to '%s'. Closing connections.",
+            getpid(), original_db_name_for_default_alias, new_db_name_for_default_alias
+        )
+        # Close all existing connections for the 'default' alias.
+        # This forces Django to re-establish them using the new settings.DATABASES configuration.
+        connections['default'].close_all()
+    else:
+        LOG.debug(
+            "PID: %s DATABASE: Default DB name remained '%s'. No connection switch needed.",
+            getpid(), original_db_name_for_default_alias)
 
 
 def _repopulate_apps(apps):
@@ -187,6 +211,7 @@ def _start_tenant(environ, config_key):
 
     Signal: django.core.signals.request_started
     """
+    logging.info(f'environnnnnnnnnnnnnn {environ}')
     http_host = environ.get("HTTP_HOST")
     if not http_host:
         LOG.warning("Could not find the host information for eox_tenant.signals")
@@ -287,3 +312,157 @@ def update_tenant_organizations(instance, **kwargs):  # pylint: disable=unused-a
         kwargs: extra arguments.
     """
     synchronize_tenant_organizations(instance)
+
+
+
+
+
+
+
+
+
+
+from celery.signals import before_task_publish, task_prerun, task_postrun
+from django.conf import settings
+from django.contrib.sites.models import Site # Import Site model
+from eox_tenant.models import *
+
+@before_task_publish.connect
+def add_tenant_context_to_task_headers(sender, headers=None, body=None, **kwargs):
+    """
+    Attaches the domain of the currently active Django Site (set by middleware)
+    to the Celery task headers. This is the tenant identifier for the worker.
+    """
+    if headers is None:
+        headers = {}
+
+    # Get the domain from the CURRENTLY ACTIVE SITE_ID (set by your middleware)
+    if hasattr(settings, 'SITE_ID'):
+        try:
+            logging.info(f'senderrrrrrrrrrrrrrrr {sender}')
+            current_site_for_request = Site.objects.get(id=settings.SITE_ID)
+            headers['x-tenant-site-domain'] = current_site_for_request.domain
+            LOG.info(f"Task publish: Attached tenant domain '{current_site_for_request.domain}' (ID: {current_site_for_request.id}) to task {sender} headers.")
+        except Site.DoesNotExist:
+            LOG.warning(f"Task publish: SITE_ID {settings.SITE_ID} has no matching Site object. Task {sender} may run with default context.")
+        except Exception as e:
+            LOG.error(f"Task publish: Error getting current site domain for task {sender}: {e}", exc_info=True)
+    else:
+        LOG.debug(f"Task publish: No non-default tenant context found (SITE_ID: {getattr(base_settings, 'SITE_ID', 'N/A')}). Task {sender} will run with worker default.")
+
+    return headers, body
+
+
+
+
+
+
+# ==============================================================================
+# Signal: task_prerun (Runs in the Celery worker process BEFORE task execution)
+# ==============================================================================
+@task_prerun.connect
+def set_tenant_context_for_task_execution(sender, task_id, task, args, kwargs, **options):
+    """
+    Adapts your middleware logic to set the correct database and site context
+    for Celery tasks based on the tenant domain passed in task headers.
+    """
+    global _worker_initial_db_name, _worker_initial_site_id
+
+    # Store worker's initial state for reversion
+    _worker_initial_db_name = connections['default'].settings_dict['NAME']
+    _worker_initial_site_id = getattr(base_settings, 'SITE_ID', None) # Current SITE_ID of the worker process
+
+    logging.info(f'intial db and site {_worker_initial_db_name} {_worker_initial_site_id}')
+    domain_from_headers = getattr(task.request, 'x-tenant-site-domain', None)
+    logging.info(f'domain_from _headerssssssss {domain_from_headers}')
+    current_pid = getpid()
+
+    if not domain_from_headers:
+        LOG.debug(f"Task {task.name} ({task_id}): No tenant domain in headers. Running with worker's default context (DB: {_worker_initial_db_name}, SITE_ID: {_worker_initial_site_id}).")
+        return # Exit early if no tenant context
+
+    # Normalize the domain (strip 'studio.' if present)
+    normalized_domain = domain_from_headers
+    is_studio_task = False 
+    if domain_from_headers.startswith("studio."):
+        normalized_domain = domain_from_headers.replace("studio.", "", 1)
+        is_studio_task = True
+    
+    LOG.info(f"Task {task.name} ({task_id}): Processing for tenant domain '{normalized_domain}' (from headers).")
+
+    target_db_name = _worker_initial_db_name # Default fallback
+    target_site_id = _worker_initial_site_id # Default fallback
+
+    try:
+        # 1. Fetch TenantConfig using your `eox_tenant.models.TenantConfig`
+        tenant_config_obj = TenantConfig.objects.get_configurations(domain=normalized_domain)
+        
+        config_to_apply = tenant_config_obj.get("lms_configs", {})
+
+        target_db_name = config_to_apply.get("DATABASE_NAME", _worker_initial_db_name)
+
+        LOG.info(f"Task {task.name} ({task_id}): TenantConfig for '{normalized_domain}' -> Target DB: '{target_db_name}', Target Site ID: '{target_site_id}'.")
+
+    except TenantConfig.DoesNotExist:
+        LOG.warning(f"Task {task.name} ({task_id}): No TenantConfig found for domain '{normalized_domain}'. Running with worker's default context.")
+        return
+    except Exception as e:
+        LOG.error(f"Task {task.name} ({task_id}): Error fetching TenantConfig for '{normalized_domain}': {e}", exc_info=True)
+        return
+
+    # 2. Switch the default MySQL database connection
+    if connections['default'].settings_dict['NAME'] != target_db_name:
+        connections['default'].settings_dict['NAME'] = target_db_name
+        connections['default'].close()
+        LOG.info(f"Task {task.name} ({task_id}): Switched default MySQL DB from '{_worker_initial_db_name}' to '{target_db_name}'.")
+    else:
+        LOG.debug(f"Task {task.name} ({task_id}): Default MySQL DB already '{target_db_name}'. No switch needed.")
+
+    # 3. Set Django settings.SITE_ID
+    """
+    if target_site_id and getattr(base_settings, 'SITE_ID', None) != target_site_id:
+        base_settings.SITE_ID = target_site_id
+        # Clear Site cache to ensure modulestore fetches the correct site-specific data
+        Site.objects.clear_cache()
+        LOG.info(f"Task {task.name} ({task_id}): Set Django settings.SITE_ID to '{target_site_id}'.")
+    elif getattr(base_settings, 'SITE_ID', None) == target_site_id:
+        LOG.debug(f"Task {task.name} ({task_id}): settings.SITE_ID already '{target_site_id}'. No change needed.")
+    else:
+        LOG.debug(f"Task {task.name} ({task_id}): No target SITE_ID specified or it's the worker's default. Skipping explicit settings.SITE_ID change.")
+    """
+
+
+
+
+# ==============================================================================
+# Signal: task_postrun (Runs in the Celery worker process AFTER task execution)
+# ==============================================================================
+@task_postrun.connect
+def revert_tenant_context_after_task_execution(sender, task_id, task, args, kwargs, retval, state, **options):
+    """
+    Reverts the database connection and Django settings.SITE_ID back to the worker's
+    original defaults after a Celery task completes. This prevents context leakage.
+    """
+    global _worker_initial_db_name, _worker_initial_site_id
+
+    # 1. Revert default MySQL DB connection
+    if _worker_initial_db_name and connections['default'].settings_dict['NAME'] != _worker_initial_db_name:
+        connections['default'].settings_dict['NAME'] = _worker_initial_db_name
+        connections['default'].close()
+        LOG.info(f"Task {task.name} ({task_id}): Reverted default MySQL DB to '{_worker_initial_db_name}'.")
+    
+    # 2. Revert Django settings.SITE_ID
+    """
+    if _worker_initial_site_id is not None and getattr(base_settings, 'SITE_ID', None) != _worker_initial_site_id:
+        base_settings.SITE_ID = _worker_initial_site_id
+        Site.objects.clear_cache() # Clear cache after reverting
+        LOG.info(f"Task {task.name} ({task_id}): Reverted settings.SITE_ID to '{_worker_initial_site_id}'.")
+    elif _worker_initial_site_id is None and getattr(base_settings, 'SITE_ID', None) is not None:
+        # If worker started with no SITE_ID, but task set one, clear it completely
+        base_settings.SITE_ID = None
+        Site.objects.clear_cache()
+        LOG.info(f"Task {task.name} ({task_id}): settings.SITE_ID was set and reverted to None.")
+    """
+    # Reset globals for the next task to ensure a clean slate
+    _worker_initial_db_name = None
+    _worker_initial_site_id = None
