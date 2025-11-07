@@ -211,7 +211,7 @@ def _start_tenant(environ, config_key):
 
     Signal: django.core.signals.request_started
     """
-    logging.info(f'environnnnnnnnnnnnnn {environ}')
+    #logging.info(f'environnnnnnnnnnnnnn {environ}')
     http_host = environ.get("HTTP_HOST")
     if not http_host:
         LOG.warning("Could not find the host information for eox_tenant.signals")
@@ -339,7 +339,7 @@ def add_tenant_context_to_task_headers(sender, headers=None, body=None, **kwargs
     # Get the domain from the CURRENTLY ACTIVE SITE_ID (set by your middleware)
     if hasattr(settings, 'SITE_ID'):
         try:
-            logging.info(f'senderrrrrrrrrrrrrrrr {sender}')
+            #logging.info(f'senderrrrrrrrrrrrrrrr {sender}')
             current_site_for_request = Site.objects.get(id=settings.SITE_ID)
             headers['x-tenant-site-domain'] = current_site_for_request.domain
             LOG.info(f"Task publish: Attached tenant domain '{current_site_for_request.domain}' (ID: {current_site_for_request.id}) to task {sender} headers.")
@@ -372,9 +372,9 @@ def set_tenant_context_for_task_execution(sender, task_id, task, args, kwargs, *
     _worker_initial_db_name = connections['default'].settings_dict['NAME']
     _worker_initial_site_id = getattr(base_settings, 'SITE_ID', None) # Current SITE_ID of the worker process
 
-    logging.info(f'intial db and site {_worker_initial_db_name} {_worker_initial_site_id}')
+    logging.info(f'Intial DB and Site {_worker_initial_db_name} {_worker_initial_site_id}')
     domain_from_headers = getattr(task.request, 'x-tenant-site-domain', None)
-    logging.info(f'domain_from _headerssssssss {domain_from_headers}')
+    logging.info(f'domain_from_headerssssssss {domain_from_headers}')
     current_pid = getpid()
 
     if not domain_from_headers:
