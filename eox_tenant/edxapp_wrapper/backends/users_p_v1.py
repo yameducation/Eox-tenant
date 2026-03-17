@@ -1,5 +1,5 @@
 """Palm backend user module."""
-from common.djangoapps.student.models.user import UserSignupSource  # pylint: disable=import-error
+from common.djangoapps.student.models import UserSignupSource  # pylint: disable=import-error
 
 
 def get_user_signup_source():
